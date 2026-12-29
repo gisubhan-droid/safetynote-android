@@ -42,8 +42,17 @@ import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebViewClient;
 
 import java.io.File;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
+
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 public class MainActivity extends BridgeActivity {
 
@@ -469,27 +478,21 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    // ── APK 다운로드 (DownloadManager) ───────────────────────────────────────
+    // ── APK 다운로드 (Thread 직접 다운로드 — HTTPS 3443 자체서명 SSL 대응) ──────
 
     /**
-     * DownloadManager로 APK 직접 다운로드
+     * Thread + HttpURLConnection(HttpsURLConnection)으로 APK 직접 다운로드
      *
-     * ✅ 자체서명 인증서(NAS HTTPS) 대응:
-     *    - https → http 프로토콜 변환 시도
-     *      (AndroidManifest usesCleartextTraffic=true 설정과 함께 동작)
-     *    - DownloadManager는 WebView SSL 예외와 별개로 동작하므로
-     *      자체서명 인증서를 직접 신뢰할 수 없음 → HTTP 변환이 가장 안전
-     *
-     * ✅ 다운로드 흐름:
-     *    startApkDownload() → DownloadManager.enqueue()
-     *    → onApkDownloadStarted() JS 콜백 → 사용자에게 진행 안내
-     *    → BroadcastReceiver(ACTION_DOWNLOAD_COMPLETE) → installDownloadedApk()
-     *    → FileProvider URI → ACTION_VIEW 설치 인텐트
+     * ✅ [BUG-APK-DL] 근본 수정:
+     *    - 기존 DownloadManager 방식은 자체서명 SSL 회피를 위해 :3443 → :3444 로 변환했으나,
+     *      외부망에서 3444 포트가 닫혀 있는 경우 다운로드가 실패함.
+     *    - 백그라운드 Thread에서 https://...:3443 으로 직접 접속하고,
+     *      NAS 자체서명 호스트에 한해 커넥션 단위 SSL TrustManager를 적용하여 해결.
+     *    - GitHub 등 외부 공인 호스트 리다이렉트(302)도 안전하게 추적.
      */
     private void startApkDownload(String url) {
         try {
-            // 기존 다운로드 파일 삭제 (재시도 시 충돌 방지)
-            File destFile = new File(
+            final File destFile = new File(
                 getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
                 "safetynote-update.apk"
             );
@@ -498,65 +501,157 @@ public class MainActivity extends BridgeActivity {
                 Log.d(TAG, "기존 APK 삭제: " + destFile.getAbsolutePath());
             }
 
-            // ✅ 자체서명 인증서 대응: NAS URL만 https → http 변환
-            // - NAS(자체서명 인증서): DownloadManager에서 SSL 오류 → http 변환 필요
-            // - GitHub/외부 공인 인증서 서버: https 그대로 유지 (http로 변환 시 차단됨)
-            // NAS 판별: github.com, githubusercontent.com 등 외부 도메인 제외
-            String downloadUrl = url;
-            if (downloadUrl.startsWith("https://")) {
-                boolean isExternalTrustedHost =
-                    downloadUrl.contains("github.com") ||
-                    downloadUrl.contains("githubusercontent.com") ||
-                    downloadUrl.contains("objects.githubusercontent.com") ||
-                    downloadUrl.contains("releases.githubusercontent.com");
-                if (!isExternalTrustedHost) {
-                    // NAS 자체서명 인증서 대응: https → http 변환
-                    downloadUrl = "http://" + downloadUrl.substring(8);
-                    // HTTPS 전용 포트(3443) → HTTP 내부 포트(3444) 변환 (FCM 등록과 동일)
-                    downloadUrl = downloadUrl.replaceAll(":3443(/|\\?|$)", ":3444$1");
-                    Log.d(TAG, "NAS URL 변환(APK): " + downloadUrl);
-                } else {
-                    Log.d(TAG, "외부 공인 서버(GitHub 등): https 유지: " + downloadUrl);
-                }
-            }
-
-            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(downloadUrl));
-            request.setTitle("Safety NOTE 업데이트");
-            request.setDescription("새 버전을 다운로드 중...");
-            request.setNotificationVisibility(
-                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-            request.setDestinationUri(Uri.fromFile(destFile));
-            // HTTP 허용 (cleartext)
-            request.setAllowedOverMetered(true);
-            request.setAllowedOverRoaming(true);
-
-            // ✅ NAS URL인 경우 Authorization 헤더 추가 (JWT 인증)
-            // APK 다운로드 URL이 /api/dist/apk/download 형태인 경우 인증 필요
-            boolean isNasUrl = !downloadUrl.contains("github.com") &&
-                               !downloadUrl.contains("githubusercontent.com");
-            if (isNasUrl) {
-                android.content.SharedPreferences prefs =
-                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-                String jwt = prefs.getString(KEY_JWT, null);
-                if (jwt != null && !jwt.isEmpty()) {
-                    request.addRequestHeader("Authorization", "Bearer " + jwt);
-                    Log.d(TAG, "APK DownloadManager: Authorization 헤더 추가");
-                }
-            }
-
-            DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
-            apkDownloadId = dm.enqueue(request);
-            Log.d(TAG, "APK 다운로드 시작: id=" + apkDownloadId + " url=" + downloadUrl);
-
             // WebView JS에 다운로드 시작 알림
             getBridge().getWebView().post(() ->
                 getBridge().getWebView().evaluateJavascript(
                     "if(window.onApkDownloadStarted) window.onApkDownloadStarted();", null)
             );
 
+            // JWT 토큰 미리 읽기 (NAS 인증 필요 시 사용)
+            android.content.SharedPreferences prefs =
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            final String jwt = prefs.getString(KEY_JWT, null);
+
+            new Thread(() -> {
+                HttpURLConnection conn = null;
+                try {
+                    String currentUrl = url;
+                    int redirectCount = 0;
+
+                    while (redirectCount < 5) {
+                        URL urlObj = new URL(currentUrl);
+                        conn = (HttpURLConnection) urlObj.openConnection();
+                        conn.setRequestMethod("GET");
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setConnectTimeout(20000);
+                        conn.setReadTimeout(60000);
+
+                        boolean isExternalTrustedHost =
+                            currentUrl.contains("github.com") ||
+                            currentUrl.contains("githubusercontent.com") ||
+                            currentUrl.contains("objects.githubusercontent.com") ||
+                            currentUrl.contains("releases.githubusercontent.com");
+
+                        if (conn instanceof HttpsURLConnection && !isExternalTrustedHost) {
+                            applyTrustAllToConnection((HttpsURLConnection) conn);
+                        }
+
+                        if (!isExternalTrustedHost && jwt != null && !jwt.isEmpty()) {
+                            conn.setRequestProperty("Authorization", "Bearer " + jwt);
+                        }
+
+                        conn.connect();
+                        int code = conn.getResponseCode();
+                        if (code == HttpURLConnection.HTTP_MOVED_PERM
+                                || code == HttpURLConnection.HTTP_MOVED_TEMP
+                                || code == HttpURLConnection.HTTP_SEE_OTHER
+                                || code == 307 || code == 308) {
+                            String loc = conn.getHeaderField("Location");
+                            conn.disconnect();
+                            if (loc == null || loc.isEmpty()) {
+                                throw new Exception("리다이렉트 Location 헤더 없음 (" + code + ")");
+                            }
+                            currentUrl = new URL(urlObj, loc).toString();
+                            redirectCount++;
+                            continue;
+                        }
+
+                        if (code != HttpURLConnection.HTTP_OK) {
+                            throw new Exception("HTTP 오류 응답: " + code);
+                        }
+                        break;
+                    }
+
+                    if (conn == null) {
+                        throw new Exception("HTTP 연결 생성 실패");
+                    }
+
+                    try (InputStream in = conn.getInputStream();
+                         FileOutputStream out = new FileOutputStream(destFile)) {
+                        byte[] buf = new byte[16384];
+                        int len;
+                        while ((len = in.read(buf)) != -1) {
+                            out.write(buf, 0, len);
+                        }
+                        out.flush();
+                    }
+                    conn.disconnect();
+                    conn = null;
+
+                    if (!destFile.exists() || destFile.length() < 1024) {
+                        throw new Exception("다운로드된 APK 파일이 비정상입니다: " + destFile.length() + " bytes");
+                    }
+
+                    Log.d(TAG, "APK 직접 다운로드 완료: " + destFile.getAbsolutePath()
+                        + " (" + destFile.length() + " bytes)");
+
+                    runOnUiThread(() -> launchApkFileInstall(destFile));
+
+                } catch (Exception e) {
+                    Log.e(TAG, "APK 직접 다운로드 실패: " + e.getMessage(), e);
+                    if (conn != null) {
+                        try { conn.disconnect(); } catch (Exception ignored) {}
+                    }
+                    getBridge().getWebView().post(() ->
+                        getBridge().getWebView().evaluateJavascript(
+                            "if(window.onApkDownloadFailed) window.onApkDownloadFailed();", null)
+                    );
+                }
+            }).start();
+
         } catch (Exception e) {
-            Log.e(TAG, "APK 다운로드 시작 실패: " + e.getMessage());
-            // WebView에 실패 알림
+            Log.e(TAG, "APK 다운로드 시작 실패: " + e.getMessage(), e);
+            getBridge().getWebView().post(() ->
+                getBridge().getWebView().evaluateJavascript(
+                    "if(window.onApkDownloadFailed) window.onApkDownloadFailed();", null)
+            );
+        }
+    }
+
+    /** 자체서명 SSL 인증서(NAS HTTPS 3443) 허용을 개별 HttpsURLConnection에만 적용 */
+    private void applyTrustAllToConnection(HttpsURLConnection httpsConn) throws Exception {
+        TrustManager[] trustAllCerts = new TrustManager[] {
+            new X509TrustManager() {
+                public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                public void checkClientTrusted(X509Certificate[] certs, String authType) {}
+                public void checkServerTrusted(X509Certificate[] certs, String authType) {}
+            }
+        };
+        SSLContext sc = SSLContext.getInstance("TLS");
+        sc.init(null, trustAllCerts, new SecureRandom());
+        httpsConn.setSSLSocketFactory(sc.getSocketFactory());
+        httpsConn.setHostnameVerifier(new HostnameVerifier() {
+            public boolean verify(String hostname, SSLSession session) { return true; }
+        });
+    }
+
+    /** 다운로드 완료된 APK 파일 설치 인텐트 실행 */
+    private void launchApkFileInstall(File apkFile) {
+        try {
+            Intent installIntent = new Intent(Intent.ACTION_VIEW);
+            installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                Uri apkUri = FileProvider.getUriForFile(
+                    MainActivity.this,
+                    getPackageName() + ".fileprovider",
+                    apkFile
+                );
+                installIntent.setDataAndType(apkUri,
+                    "application/vnd.android.package-archive");
+                installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                Log.d(TAG, "FileProvider URI: " + apkUri.toString());
+            } else {
+                installIntent.setDataAndType(
+                    Uri.fromFile(apkFile),
+                    "application/vnd.android.package-archive"
+                );
+            }
+
+            startActivity(installIntent);
+            Log.d(TAG, "APK 설치 인텐트 실행 완료");
+        } catch (Exception e) {
+            Log.e(TAG, "APK 설치 실패: " + e.getMessage(), e);
             getBridge().getWebView().post(() ->
                 getBridge().getWebView().evaluateJavascript(
                     "if(window.onApkDownloadFailed) window.onApkDownloadFailed();", null)
