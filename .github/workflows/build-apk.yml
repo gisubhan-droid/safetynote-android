@@ -37,11 +37,11 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-         - name: Verify pre-installed Android SDK
-     run: |
-       SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-       echo "ANDROID_HOME=$SDK_DIR" >> $GITHUB_ENV
-       yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+      - name: Verify pre-installed Android SDK
+        run: |
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_DIR" >> $GITHUB_ENV
+          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
 
       - name: Install npm packages
         run: npm ci
